@@ -1,0 +1,9 @@
+.DS_Store
+*.swp
+*.xcuserstate
+DerivedData/
+build/
+dist/
+*.log
+*.zip
+
