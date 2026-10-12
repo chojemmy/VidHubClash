@@ -22,7 +22,7 @@ struct AppConfig: Codable, Equatable {
         relayListenPort: 8443,
         proxyHost: "127.0.0.1",
         proxyPort: 7890,
-        clashSocketPath: "/tmp/verge/verge-mihomo.sock",
+        clashSocketPath: "/var/run/clash-verge-service/users/501/verge-mihomo.sock",
         matchKeywords: ["okemby", "emby"]
     )
 
@@ -467,42 +467,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func clashSocketCandidates() -> [String] {
+        var candidates: [String] = []
+        let configured = config.clashSocketPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !configured.isEmpty { candidates.append(configured) }
+
+        candidates.append("/var/run/clash-verge-service/users/501/verge-mihomo.sock")
+        candidates.append("/tmp/verge/verge-mihomo.sock")
+
+        let base = "/var/run/clash-verge-service/users"
+        if let users = try? FileManager.default.contentsOfDirectory(atPath: base) {
+            for user in users.sorted() {
+                let path = "\(base)/\(user)/verge-mihomo.sock"
+                if FileManager.default.fileExists(atPath: path) { candidates.append(path) }
+            }
+        }
+
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0).inserted }
+    }
+
     private func fetchConnections() -> Result<[ClashConnection], Error> {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = [
-            "--unix-socket", config.clashSocketPath,
-            "-sS",
-            "http://localhost/connections",
-        ]
+        var lastError: Error?
+        for path in clashSocketCandidates() {
+            guard FileManager.default.fileExists(atPath: path) else { continue }
 
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        try? process.run()
-        process.waitUntilExit()
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            process.arguments = [
+                "--unix-socket", path,
+                "-sS",
+                "--max-time", "3",
+                "http://localhost/connections",
+            ]
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let decoded: ClashConnections
-        do {
-            decoded = try JSONDecoder().decode(ClashConnections.self, from: data)
-        } catch {
-            return .failure(error)
-        }
-        let filtered = decoded.connections.filter { conn in
-            let host = (conn.metadata.host ?? "").lowercased()
-            let port = conn.metadata.destinationPort ?? ""
-            let rulePayload = (conn.rulePayload ?? "").lowercased()
-            let configuredPort = String(config.targetPort)
-            let domainMatch = config.domains.contains { domain in
-                host == domain || host.hasSuffix("." + domain) || rulePayload.contains(domain)
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+            do {
+                try process.run()
+            } catch {
+                lastError = error
+                continue
             }
-            let keywordMatch = config.matchKeywords.contains { keyword in
-                host.contains(keyword) || rulePayload.contains(keyword)
+            process.waitUntilExit()
+
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            do {
+                let decoded = try JSONDecoder().decode(ClashConnections.self, from: data)
+                if path != config.clashSocketPath {
+                    config.clashSocketPath = path
+                    config.save()
+                }
+                let filtered = decoded.connections.filter { conn in
+                    let host = (conn.metadata.host ?? "").lowercased()
+                    let port = conn.metadata.destinationPort ?? ""
+                    let rulePayload = (conn.rulePayload ?? "").lowercased()
+                    let configuredPort = String(config.targetPort)
+                    let domainMatch = config.domains.contains { domain in
+                        host == domain || host.hasSuffix("." + domain) || rulePayload.contains(domain)
+                    }
+                    let keywordMatch = config.matchKeywords.contains { keyword in
+                        host.contains(keyword) || rulePayload.contains(keyword)
+                    }
+                    return domainMatch || keywordMatch || port == configuredPort
+                }
+                return .success(filtered)
+            } catch {
+                lastError = error
             }
-            return domainMatch || keywordMatch || port == configuredPort
         }
-        return .success(filtered)
+        return .failure(lastError ?? NSError(domain: "VidHubClash", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Clash API socket not found"]))
     }
 
     private func updateStats(_ connections: [ClashConnection]) {
